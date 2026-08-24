@@ -1,284 +1,306 @@
-"use client"
+// src/components/appointments/appointment-dialog.tsx
+// Client Component: formulario para crear una cita con reserva por bloques.
+// El usuario elige doctor y fecha; el servidor calcula los bloques libres
+// (disponibilidad del doctor menos citas tomadas) y se elige uno tocándolo.
+// La validación definitiva vive en el Server Action createAppointment.
 
-import { useState } from "react"
+"use client";
 
-import { Button } from "@/components/ui/button"
+import { useState, useTransition } from "react";
+import { useRouter } from "next/navigation";
+import {
+  createAppointment,
+  fetchSlots,
+} from "@/app/o/[slug]/agenda/actions";
+import type { Slot } from "@/lib/slots";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
-} from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
-} from "@/components/ui/select"
-import { Textarea } from "@/components/ui/textarea"
+} from "@/components/ui/select";
+import { cn } from "@/lib/utils";
 
-export type AppointmentFormData = {
-  patientName: string
-  identification: string
-  phone: string
-  email: string
-  doctor: string
-  specialty: string
-  date: string
-  status: string
-  startTime: string
-  endTime: string
-  reason: string
-}
+type Option = { id: string; label: string };
 
-type AppointmentDialogProps = {
-  onCreateAppointment: (appointment: AppointmentFormData) => void
-}
+type SlotsState =
+  | { kind: "idle" }
+  | { kind: "loading" }
+  | { kind: "closed" } // el doctor no atiende ese día
+  | { kind: "full" } // atiende pero no quedan bloques
+  | { kind: "ready"; slots: Slot[] };
 
-const initialFormData: AppointmentFormData = {
-  patientName: "",
-  identification: "",
-  phone: "",
-  email: "",
-  doctor: "",
-  specialty: "",
+const emptyForm = {
+  doctorId: "",
+  patientId: "",
   date: "",
-  status: "confirmada",
-  startTime: "",
-  endTime: "",
   reason: "",
-}
+  symptoms: "",
+};
 
 export function AppointmentDialog({
-  onCreateAppointment,
-}: AppointmentDialogProps) {
-  const [open, setOpen] = useState(false)
-  const [formData, setFormData] =
-    useState<AppointmentFormData>(initialFormData)
+  orgSlug,
+  doctors,
+  patients,
+}: {
+  orgSlug: string;
+  doctors: Option[];
+  patients: Option[];
+}) {
+  const router = useRouter();
+  const [open, setOpen] = useState(false);
+  const [form, setForm] = useState(emptyForm);
+  const [slot, setSlot] = useState<Slot | null>(null);
+  const [slotsState, setSlotsState] = useState<SlotsState>({ kind: "idle" });
+  const [error, setError] = useState("");
+  const [loadingSlots, startLoadingSlots] = useTransition();
+  const [submitting, startSubmitting] = useTransition();
 
-  function handleInputChange(
-    event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>
-  ) {
-    const { id, value } = event.target
+  const doctorItems = Object.fromEntries(doctors.map((d) => [d.id, d.label]));
+  const patientItems = Object.fromEntries(patients.map((p) => [p.id, p.label]));
 
-    setFormData((currentData) => ({
-      ...currentData,
-      [id]: value,
-    }))
+  const todayISO = new Date().toLocaleDateString("sv-SE"); // "YYYY-MM-DD"
+
+  const isValid = form.doctorId && form.patientId && form.date && slot;
+
+  function loadSlots(doctorId: string, date: string) {
+    setSlot(null);
+    if (!doctorId || !date) {
+      setSlotsState({ kind: "idle" });
+      return;
+    }
+    setSlotsState({ kind: "loading" });
+    startLoadingSlots(async () => {
+      const result = await fetchSlots(orgSlug, doctorId, date);
+      if (!result.ok) {
+        setSlotsState({ kind: "idle" });
+        setError(result.error);
+        return;
+      }
+      if (!result.worksToday) {
+        setSlotsState({ kind: "closed" });
+      } else if (result.slots.length === 0) {
+        setSlotsState({ kind: "full" });
+      } else {
+        setSlotsState({ kind: "ready", slots: result.slots });
+      }
+    });
   }
 
-  function handleSelectChange(field: keyof AppointmentFormData, value: string) {
-    setFormData((currentData) => ({
-      ...currentData,
-      [field]: value,
-    }))
+  function update(key: keyof typeof emptyForm, value: string | null) {
+    const v = value ?? "";
+    setForm((f) => ({ ...f, [key]: v }));
+    setError("");
+    if (key === "doctorId") loadSlots(v, form.date);
+    if (key === "date") loadSlots(form.doctorId, v);
   }
 
-  function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
+  function resetAndClose() {
+    setForm(emptyForm);
+    setSlot(null);
+    setSlotsState({ kind: "idle" });
+    setError("");
+    setOpen(false);
+  }
 
-    onCreateAppointment(formData)
-
-    setFormData(initialFormData)
-    setOpen(false)
+  function handleSubmit() {
+    if (!isValid || !slot) return;
+    setError("");
+    startSubmitting(async () => {
+      const result = await createAppointment(orgSlug, {
+        doctorId: form.doctorId,
+        patientId: form.patientId,
+        date: form.date,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
+        reason: form.reason,
+        symptoms: form.symptoms,
+      });
+      if (!result.ok) {
+        setError(result.error);
+        // El bloque pudo haberse tomado en la carrera: refrescar la grilla.
+        loadSlots(form.doctorId, form.date);
+        return;
+      }
+      resetAndClose();
+      router.refresh();
+    });
   }
 
   return (
-    <>
-      <Button onClick={() => setOpen(true)}>Nueva cita</Button>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => (next ? setOpen(true) : resetAndClose())}
+    >
+      <DialogTrigger render={<Button>Nueva cita</Button>} />
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>Nueva cita</DialogTitle>
+          <DialogDescription>
+            Elegí doctor y fecha para ver los horarios disponibles. La cita se
+            crea como pendiente de confirmación.
+          </DialogDescription>
+        </DialogHeader>
 
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-[720px]">
-          <DialogHeader>
-            <DialogTitle>Nueva cita médica</DialogTitle>
-            <DialogDescription>
-              Complete la información para registrar una nueva reserva en la agenda.
-            </DialogDescription>
-          </DialogHeader>
+        {error && (
+          <p
+            role="alert"
+            className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+          >
+            {error}
+          </p>
+        )}
 
-          <form className="grid gap-6 py-4" onSubmit={handleSubmit}>
-            <section>
-              <h3 className="mb-4 text-sm font-semibold text-slate-900">
-                Información del paciente
-              </h3>
+        <div className="space-y-4 py-2">
+          <div className="space-y-2">
+            <Label>Doctor</Label>
+            <Select
+              items={doctorItems}
+              value={form.doctorId}
+              onValueChange={(v) => update("doctorId", v)}
+            >
+              <SelectTrigger className="w-full">
+                <SelectValue placeholder="Seleccionar doctor" />
+              </SelectTrigger>
+              <SelectContent>
+                {doctors.map((d) => (
+                  <SelectItem key={d.id} value={d.id}>
+                    {d.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
 
-              <div className="grid gap-4 md:grid-cols-2">
-                <div className="grid gap-2">
-                  <Label htmlFor="patientName">Paciente</Label>
-                  <Input
-                    id="patientName"
-                    value={formData.patientName}
-                    onChange={handleInputChange}
-                    placeholder="Ej. María Rodríguez"
-                  />
+          <div className="space-y-2">
+            <Label>Paciente</Label>
+            <Select
+              items={patientItems}
+              value={form.patientId}
+              onValueChange={(v) => update("patientId", v)}
+            >
+              <SelectTrigger className="w-full">
+                <SelectValue placeholder="Seleccionar paciente" />
+              </SelectTrigger>
+              <SelectContent>
+                {patients.map((p) => (
+                  <SelectItem key={p.id} value={p.id}>
+                    {p.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="date">Fecha</Label>
+            <Input
+              id="date"
+              type="date"
+              min={todayISO}
+              value={form.date}
+              onChange={(e) => update("date", e.target.value)}
+            />
+          </div>
+
+          <div className="space-y-2">
+            <Label>Horario</Label>
+            <div className="rounded-md border p-3">
+              {slotsState.kind === "idle" && (
+                <p className="text-sm text-muted-foreground">
+                  Seleccioná doctor y fecha para ver los horarios.
+                </p>
+              )}
+              {(slotsState.kind === "loading" || loadingSlots) &&
+                slotsState.kind !== "ready" && (
+                  <p className="text-sm text-muted-foreground">
+                    Buscando horarios…
+                  </p>
+                )}
+              {slotsState.kind === "closed" && !loadingSlots && (
+                <p className="text-sm text-muted-foreground">
+                  El doctor no atiende ese día.
+                </p>
+              )}
+              {slotsState.kind === "full" && !loadingSlots && (
+                <p className="text-sm text-muted-foreground">
+                  No quedan horarios disponibles para ese día.
+                </p>
+              )}
+              {slotsState.kind === "ready" && (
+                <div className="grid grid-cols-3 gap-2">
+                  {slotsState.slots.map((s) => {
+                    const active =
+                      slot?.startTime === s.startTime &&
+                      slot?.endTime === s.endTime;
+                    return (
+                      <button
+                        key={s.startTime}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setSlot(active ? null : s)}
+                        className={cn(
+                          "rounded-md border px-2 py-1.5 text-sm transition-colors focus-visible:ring-3 focus-visible:ring-ring/50 outline-none",
+                          active
+                            ? "border-primary bg-primary text-primary-foreground"
+                            : "hover:bg-accent hover:text-accent-foreground"
+                        )}
+                      >
+                        {s.startTime}
+                      </button>
+                    );
+                  })}
                 </div>
-
-                <div className="grid gap-2">
-                  <Label htmlFor="identification">Identificación</Label>
-                  <Input
-                    id="identification"
-                    value={formData.identification}
-                    onChange={handleInputChange}
-                    placeholder="Ej. 1-1111-1111"
-                  />
-                </div>
-
-                <div className="grid gap-2">
-                  <Label htmlFor="phone">Teléfono</Label>
-                  <Input
-                    id="phone"
-                    value={formData.phone}
-                    onChange={handleInputChange}
-                    placeholder="Ej. 8888-8888"
-                  />
-                </div>
-
-                <div className="grid gap-2">
-                  <Label htmlFor="email">Correo</Label>
-                  <Input
-                    id="email"
-                    type="email"
-                    value={formData.email}
-                    onChange={handleInputChange}
-                    placeholder="paciente@email.com"
-                  />
-                </div>
-              </div>
-            </section>
-
-            <section>
-              <h3 className="mb-4 text-sm font-semibold text-slate-900">
-                Información de la cita
-              </h3>
-
-              <div className="grid gap-4 md:grid-cols-2">
-                <div className="grid gap-2">
-                  <Label>Médico</Label>
-                  <Select
-                    value={formData.doctor}
-                    onValueChange={(value) =>
-                      handleSelectChange("doctor", value)
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue placeholder="Seleccione un médico" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="dr-carlos-vargas">
-                        Dr. Carlos Vargas
-                      </SelectItem>
-                      <SelectItem value="dra-maria-solano">
-                        Dra. María Solano
-                      </SelectItem>
-                      <SelectItem value="dr-jose-mora">
-                        Dr. José Mora
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="grid gap-2">
-                  <Label>Especialidad</Label>
-                  <Select
-                    value={formData.specialty}
-                    onValueChange={(value) =>
-                      handleSelectChange("specialty", value)
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue placeholder="Seleccione una especialidad" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="medicina-general">
-                        Medicina General
-                      </SelectItem>
-                      <SelectItem value="pediatria">Pediatría</SelectItem>
-                      <SelectItem value="ginecologia">Ginecología</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="grid gap-2">
-                  <Label htmlFor="date">Fecha</Label>
-                  <Input
-                    id="date"
-                    type="date"
-                    value={formData.date}
-                    onChange={handleInputChange}
-                  />
-                </div>
-
-                <div className="grid gap-2">
-                  <Label>Estado</Label>
-                  <Select
-                    value={formData.status}
-                    onValueChange={(value) =>
-                      handleSelectChange("status", value)
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue placeholder="Seleccione un estado" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="pendiente">Pendiente</SelectItem>
-                      <SelectItem value="confirmada">Confirmada</SelectItem>
-                      <SelectItem value="reprogramada">Reprogramada</SelectItem>
-                      <SelectItem value="cancelada">Cancelada</SelectItem>
-                      <SelectItem value="completada">Completada</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="grid gap-2">
-                  <Label htmlFor="startTime">Hora inicio</Label>
-                  <Input
-                    id="startTime"
-                    type="time"
-                    value={formData.startTime}
-                    onChange={handleInputChange}
-                  />
-                </div>
-
-                <div className="grid gap-2">
-                  <Label htmlFor="endTime">Hora fin</Label>
-                  <Input
-                    id="endTime"
-                    type="time"
-                    value={formData.endTime}
-                    onChange={handleInputChange}
-                  />
-                </div>
-
-                <div className="grid gap-2 md:col-span-2">
-                  <Label htmlFor="reason">Motivo</Label>
-                  <Textarea
-                    id="reason"
-                    value={formData.reason}
-                    onChange={handleInputChange}
-                    placeholder="Ej. Consulta general, control, valoración médica..."
-                  />
-                </div>
-              </div>
-            </section>
-
-            <div className="flex flex-col-reverse gap-3 border-t pt-4 sm:flex-row sm:justify-end">
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setOpen(false)}
-              >
-                Cancelar
-              </Button>
-
-              <Button type="submit">Guardar cita</Button>
+              )}
             </div>
-          </form>
-        </DialogContent>
-      </Dialog>
-    </>
-  )
+            {slot && (
+              <p className="text-sm text-muted-foreground">
+                Bloque seleccionado: {slot.startTime} – {slot.endTime}
+              </p>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="reason">Motivo</Label>
+            <Input
+              id="reason"
+              value={form.reason}
+              onChange={(e) => update("reason", e.target.value)}
+              placeholder="Consulta general…"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="symptoms">Síntomas</Label>
+            <Textarea
+              id="symptoms"
+              value={form.symptoms}
+              onChange={(e) => update("symptoms", e.target.value)}
+              placeholder="Describir síntomas…"
+            />
+          </div>
+        </div>
+
+        <DialogFooter>
+          <Button onClick={handleSubmit} disabled={!isValid || submitting}>
+            {submitting ? "Guardando…" : "Guardar cita"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
 }

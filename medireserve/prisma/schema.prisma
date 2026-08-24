@@ -1,0 +1,273 @@
+// schema.prisma — MediReserve (multi-tenant)
+// Ubicación en el repo: medireserve/prisma/schema.prisma
+//
+// Multi-tenant por columna: cada fila de negocio pertenece a una
+// Organization (hospital). El aislamiento se hace filtrando por
+// organizationId. Los catálogos médicos base (Category, Specialty,
+// Condition, Symptom) son COMPARTIDOS entre todas las organizaciones.
+
+datasource db {
+  provider = "sqlite"
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// ============================================================
+// ORGANIZACIÓN (inquilino) Y CONFIGURACIÓN
+// ============================================================
+
+model Organization {
+  id           String   @id @default(cuid())
+  name         String
+  slug         String   @unique // identificador en URL, p.ej. /h/hospital-a
+  hospitalName String?
+  address      String?
+  createdAt    DateTime @default(now())
+
+  settings     OrgSettings?
+  users        User[]
+  patients     Patient[]
+  doctors      Doctor[]
+  assistants   Assistant[]
+  appointments Appointment[]
+}
+
+model OrgSettings {
+  id             String       @id @default(cuid())
+  organizationId String       @unique
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  // Pago modular: "none" | "onsite" | "online"
+  paymentMode      String  @default("none")
+  requireInsurance Boolean @default(false)
+  requireIdentity  Boolean @default(false)
+  currency         String  @default("CRC")
+
+  // Colores de marca del portal (hex "#rrggbb")
+  brandPrimary String @default("#155dfc") // botones, enlaces, ring, header
+  brandAccent  String @default("#00a63e") // badges/detalles secundarios
+}
+
+// ============================================================
+// CUENTA Y ROLES
+// role: "patient" | "doctor" | "assistant" | "org_admin" | "super_admin"
+// super_admin es de plataforma y no pertenece a una organización.
+// ============================================================
+
+model User {
+  id           String   @id @default(cuid())
+  email        String
+  passwordHash String? // null si entra por proveedor social
+  provider     String   @default("email") // "email" | "google" | ...
+  role         String   @default("patient")
+  createdAt    DateTime @default(now())
+
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id])
+
+  patient   Patient?
+  doctor    Doctor?
+  assistant Assistant?
+
+  @@unique([organizationId, email]) // email único por organización
+}
+
+// ============================================================
+// PACIENTE
+// ============================================================
+
+model Patient {
+  id             String       @id @default(cuid())
+  userId         String       @unique
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  fullName  String
+  birthDate DateTime?
+  phone     String?
+
+  // Preferencias de comunicación
+  prefEmail    Boolean @default(true)
+  prefSms      Boolean @default(false)
+  prefWhatsapp Boolean @default(false)
+  prefCall     Boolean @default(false)
+
+  identityVerified Boolean   @default(false)
+  termsAcceptedAt  DateTime?
+
+  medicalHistory MedicalHistory?
+  insurance      Insurance?
+  favorites      Favorite[]
+  reviews        Review[]
+  appointments   Appointment[]
+}
+
+model MedicalHistory {
+  id        String  @id @default(cuid())
+  patientId String  @unique
+  patient   Patient @relation(fields: [patientId], references: [id], onDelete: Cascade)
+
+  // Historial básico como texto/JSON (se puede normalizar más adelante)
+  allergies   String?
+  medications String?
+  conditions  String?
+  notes       String?
+}
+
+model Insurance {
+  id           String  @id @default(cuid())
+  patientId    String  @unique
+  patient      Patient @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  provider     String
+  policyNumber String
+  verified     Boolean @default(false)
+}
+
+// ============================================================
+// DOCTOR Y DISPONIBILIDAD
+// ============================================================
+
+model Doctor {
+  id             String       @id @default(cuid())
+  userId         String       @unique
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  fullName        String
+  bio             String?
+  photoUrl        String?
+  ratingAvg       Float   @default(0) // derivado de las reseñas
+  consultationFee Float?
+
+  specialties  Specialty[] // m-n implícita
+  assistants   Assistant[] // m-n implícita (uno o varios asistentes)
+  availability Availability[]
+  reviews      Review[]
+  favoritedBy  Favorite[]
+  appointments Appointment[]
+}
+
+model Availability {
+  id          String @id @default(cuid())
+  doctorId    String
+  doctor      Doctor @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  dayOfWeek   Int // 0=domingo ... 6=sábado
+  startTime   String // "HH:mm"
+  endTime     String
+  slotMinutes Int    @default(30) // duración de cada slot sugerido
+}
+
+// ============================================================
+// ASISTENTE
+// Apoya a uno o varios doctores: confirma citas, registra el uso
+// de seguro y actualiza datos del paciente en la visita.
+// ============================================================
+
+model Assistant {
+  id             String       @id @default(cuid())
+  userId         String       @unique
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  fullName String
+  phone    String?
+
+  doctors               Doctor[] // m-n implícita
+  confirmedAppointments Appointment[] // citas que este asistente confirmó
+}
+
+// ============================================================
+// CATÁLOGOS COMPARTIDOS (motor de búsqueda)
+// Síntoma → Condición → Especialidad → Doctores
+// ============================================================
+
+model Category {
+  id          String      @id @default(cuid())
+  name        String      @unique
+  specialties Specialty[]
+}
+
+model Specialty {
+  id         String      @id @default(cuid())
+  name       String      @unique
+  categoryId String?
+  category   Category?   @relation(fields: [categoryId], references: [id])
+  doctors    Doctor[] // m-n implícita
+  conditions Condition[] // m-n implícita
+}
+
+model Condition {
+  id          String      @id @default(cuid())
+  name        String      @unique // enfermedad común
+  specialties Specialty[] // m-n implícita
+  symptoms    Symptom[] // m-n implícita
+}
+
+model Symptom {
+  id         String      @id @default(cuid())
+  name       String      @unique
+  conditions Condition[] // m-n implícita
+}
+
+// ============================================================
+// INTERACCIÓN PACIENTE ↔ DOCTOR
+// ============================================================
+
+model Favorite {
+  patientId String
+  doctorId  String
+  patient   Patient  @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  doctor    Doctor   @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@id([patientId, doctorId])
+}
+
+model Review {
+  id        String   @id @default(cuid())
+  patientId String
+  doctorId  String
+  patient   Patient  @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  doctor    Doctor   @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  rating    Int // 1..5
+  comment   String?
+  createdAt DateTime @default(now())
+}
+
+// ============================================================
+// CITA
+// status: "pending" | "confirmed" | "cancelled" | "rescheduled" | "completed"
+// ============================================================
+
+model Appointment {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+  patientId      String
+  patient        Patient      @relation(fields: [patientId], references: [id])
+  doctorId       String
+  doctor         Doctor       @relation(fields: [doctorId], references: [id])
+
+  date      DateTime
+  startTime String // "HH:mm"
+  endTime   String
+  status    String   @default("pending")
+  reason    String?
+  symptoms  String?
+  createdAt DateTime @default(now())
+
+  // --- Confirmación de asistencia (trabajo del asistente) ---
+  attendanceConfirmed Boolean    @default(false)
+  confirmedAt         DateTime?
+  confirmedById       String?
+  confirmedBy         Assistant? @relation(fields: [confirmedById], references: [id])
+  confirmationMethod  String? // "phone" | "whatsapp" | "email" | "sms"
+
+  // Seguro para ESTA visita (lo define el asistente al recibir al paciente)
+  withInsurance Boolean?
+}
